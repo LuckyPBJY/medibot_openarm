@@ -7,8 +7,16 @@ topics:
   cmd_vel: /cmd_vel
   left_arm_cmd: /left_forward_position_controller/commands
   right_arm_cmd: /right_forward_position_controller/commands
-  left_gripper_action: left_gripper_controller/gripper_cmd
-  right_gripper_action: right_gripper_controller/gripper_cmd
+  # 夹爪“实际下发值”：由独立 gripper_cmd_node 发布（GripperCommand.position, m）
+  left_gripper_issued: /gripper/left/issued
+  right_gripper_issued: /gripper/right/issued
+  # IK 目标（人意图）：仅握把跟踪期间由 ik_teleop 发布
+  left_tcp_target: /vr/left_tcp_target
+  right_tcp_target: /vr/right_tcp_target
+  left_gripper_cmd: /gripper/left/command
+  right_gripper_cmd: /gripper/right/command
+  # 手柄输入：右手 B=开始/保存，右摇杆按下=丢弃
+  controller_input: /vr/controller_input
   left_ee_frame: openarm_left_hand_tcp
   right_ee_frame: openarm_right_hand_tcp
   world_frame: world
@@ -22,7 +30,8 @@ collection:
   control_hz: 30.0
   queue_size: 10
   sync_slop: 0.05
-  jpeg_quality: 80
+  # 少于该帧数的 episode 不落盘（避免 1 帧的无用样本）
+  min_episode_frames: 10
 
 replay:
   # dataset: datasets/episode_0.hdf5   # 留空则自动选 datasets 下最新 episode_*.hdf5
@@ -32,13 +41,43 @@ replay:
   speed: 1.0
   stop_every_actions: 0
   stop_time: 0.5
+  # 开播前移到 hands_up 的最短时间；关节差大时按约 0.6 rad/s 加长。播放从 hands_up 起，只叠加相对第一帧的变化
   transition_duration: 1.0
   loop: false
   home_wait: 2.5
+  # 播完或退出时回到 hands_up，不回全零 home
   home_after_finish: true
   home_on_shutdown: true
+  # false：先移到 hands_up 再播；true：跳过这段对齐
   skip_home: false
   replay_base: true
   # 与 VR 底盘限速一致
   max_linear_speed: 0.1
   max_angular_speed: 0.2
+
+# pi0.5 策略推理（openarm_policy_client）默认参数。
+# 话题/相机沿用上面的 topics / camera，本段只放推理控制参数。
+policy:
+  mode: joint                 # joint | eef
+  server_host: 127.0.0.1
+  server_port: 8000
+  control_hz: 30.0
+  action_horizon: 30
+  prefetch_actions: 12        # 剩余动作 <= 该值时提前请求下一 chunk
+  chunk_max_age_s: 1.0        # 超过该年龄的 chunk 丢弃重查
+  obs_max_age_s: 0.5
+  watchdog_timeout_s: 1.5     # 观测超时则自动 disable
+  max_joint_vel_rad_s: 1.5    # 启动阶段建议 1.0~1.5，稳定后再放宽
+  joint_limit_margin_rad: 0.02
+  max_target_jump_m: 0.30     # EEF 目标单步跳变保护(超限只跳过一次,真正限幅靠关节 slew)
+  max_target_rot_rad: 1.0
+  home_duration_s: 2.5
+  home_on_shutdown: true
+  # 数采/回放的起始姿态是 hands_up（双臂 [0,0,0,2.0,0,0,0]，夹爪张开）。
+  # 策略默认也先对齐到 hands_up，避免从 bringup 的零位直接开始。
+  start_pose: hands_up        # hands_up | current
+  hands_up_duration_s: 2.5    # 最短对齐时间；实际按 0.6 rad/s 计算
+  hands_up_settle_s: 1.0      # 到位后额外等待稳定的时间
+  hands_up_measured_tolerance_rad: 0.20  # 多轮开始时实测姿态与首次参考的最大偏差
+  shutdown_pose: hands_up     # hands_up | home | none
+  prompt: manipulate the object with both arms

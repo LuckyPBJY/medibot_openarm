@@ -18,6 +18,7 @@ usage() {
   12 全身 VR 遥操作
   13 数据采集
   14 数据回放
+  15 策略推理（joint/eef，需先启动 policy server）
 
 分布步骤：
   1  安装 CAN 绑定（仅首次）
@@ -277,6 +278,19 @@ run_component() {
         --real --bimanual --skip-check --no-xr-bridge || status=$?
       ;;
 
+    arm_policy)
+      load_ros_environment || keep_terminal_open 1
+      activate_openarm_environment || keep_terminal_open 1
+      local policy_mode="joint"
+      local policy_server="${POLICY_SERVER:-127.0.0.1:8000}"
+      [[ -f "${state_dir}/policy_mode" ]] && read -r policy_mode <"${state_dir}/policy_mode"
+      [[ -f "${state_dir}/policy_server" ]] && read -r policy_server <"${state_dir}/policy_server"
+      echo "[INFO] 启动策略推理: mode=${policy_mode}, server=${policy_server}"
+      echo "[提示] 确认策略 server 已启动；默认需要在本终端按 Enter 使能。"
+      "${script_dir}/policy/launch_policy.sh" "${policy_mode}" \
+        --server "${policy_server}" --skip-check || status=$?
+      ;;
+
     chassis_driver)
       load_ros_environment || keep_terminal_open 1
       echo "[INFO] Python: $(command -v python3) ($(python3 --version 2>&1))"
@@ -374,6 +388,7 @@ run_component() {
       sleep 5
       echo "[INFO] 启动数据采集（相机 + 关节/末端 + odom/cmd_vel）..."
       echo "[INFO] 请确认已启动相机(9)、机械臂(3或5)、底盘(6/7/8，可选)。"
+      echo "[INFO] 命令通道来自 VR 遥操作(5)：未启动时不会记录任何帧，episode 也无法保存。"
       echo "[INFO] SPACE=开始/停止录制并保存，ESC=退出。"
       python3 "${project_dir}/data_collection/data_collection.py" \
         --config "${project_dir}/data_collection/config.yaml" \
@@ -399,11 +414,23 @@ run_component() {
       # 快速启动 14 时 FP/底盘同窗并行启动，稍等控制器就绪
       sleep 5
       echo "[INFO] 启动数据回放（HDF5 → 臂/夹爪/可选底盘）..."
-      echo "[INFO] SPACE=播放/暂停，ESC=退出（默认回 home）。"
+      echo "[INFO] 先移到 hands_up，再 SPACE=播放/暂停；播完或 ESC 退出时回到 hands_up。"
       echo "[INFO] 数据目录：${project_dir}/datasets"
       python3 "${project_dir}/data_collection/replay.py" \
         --config "${project_dir}/data_collection/config.yaml" \
         --datasets-dir "${project_dir}/datasets" || status=$?
+      ;;
+
+    gripper_cmd)
+      load_ros_environment || keep_terminal_open 1
+      activate_openarm_environment || keep_terminal_open 1
+      existing_gripper="$(pgrep -f 'openarm_vr_ik_teleop\.gripper_cmd_node' | head -1 || true)"
+      if [[ -n "${existing_gripper}" ]]; then
+        echo "[错误] 已有 gripper_cmd_node 在运行（pid ${existing_gripper}）；请先输入 0 关闭，或 kill ${existing_gripper}。" >&2
+        keep_terminal_open 1
+      fi
+      echo "[INFO] 启动独立夹爪命令节点（/gripper/*/command -> action -> /gripper/*/issued）..."
+      python3 -c "from openarm_vr_ik_teleop.gripper_cmd_node import main; main()" || status=$?
       ;;
 
     *)
@@ -633,6 +660,10 @@ start_cameras_window() {
 }
 
 prepare_for_vr_stack() {
+  if component_is_running arm_policy; then
+    echo "[错误] 策略推理（菜单 15）正在运行，与 VR 冲突；请先输入 0 关闭。" >&2
+    return 1
+  fi
   if component_is_running arm_moveit; then
     echo "[错误] MoveIt 2（菜单 4）已运行，与 VR 冲突；请先输入 0 关闭。" >&2
     return 1
@@ -649,7 +680,32 @@ prepare_for_vr_stack() {
   return 0
 }
 
+prepare_for_policy_stack() {
+  if component_is_running arm_vr; then
+    echo "[错误] VR 遥操作正在运行，与策略推理冲突；请先输入 0 关闭。" >&2
+    return 1
+  fi
+  if component_is_running arm_moveit; then
+    echo "[错误] MoveIt 2（菜单 4）正在运行，与策略推理冲突；请先输入 0 关闭。" >&2
+    return 1
+  fi
+  if component_is_running data_replay || component_is_running arm_bringup_fp; then
+    echo "[错误] 数据回放/forward_position 驱动已运行，与策略推理冲突；请先输入 0 关闭。" >&2
+    return 1
+  fi
+  if component_is_running arm_bringup; then
+    echo "[INFO] 检测到菜单 3 驱动；策略推理将使用自带 bringup，先关闭菜单 3..."
+    stop_component "${state_dir}/arm_bringup.pid"
+    sleep 1
+  fi
+  return 0
+}
+
 prepare_for_replay_stack() {
+  if component_is_running arm_policy; then
+    echo "[错误] 策略推理（菜单 15）正在运行，与回放冲突；请先输入 0 关闭。" >&2
+    return 1
+  fi
   if component_is_running arm_vr; then
     echo "[错误] 机械臂 VR 已运行，与回放冲突；请先输入 0 关闭。" >&2
     return 1
@@ -661,6 +717,11 @@ prepare_for_replay_stack() {
   if component_is_running arm_bringup; then
     echo "[INFO] 检测到菜单 3 驱动；回放改用 forward_position，先关闭菜单 3..."
     stop_component "${state_dir}/arm_bringup.pid"
+    sleep 1
+  fi
+  if component_is_running gripper_cmd; then
+    echo "[INFO] 检测到残留的 gripper_cmd 节点；先关闭，避免重复发送夹爪命令..."
+    stop_component "${state_dir}/gripper_cmd.pid"
     sleep 1
   fi
   return 0
@@ -738,12 +799,56 @@ start_data_collection_stack_window() {
   start_components_window components titles "数据采集" 1
 }
 
+# 15：策略推理（CAN + bringup/policy + 相机 + 采集）
+start_policy_stack_window() {
+  local policy_mode=""
+  read -r -p "策略模式 [joint/eef]（默认 joint）：" policy_mode
+  policy_mode="${policy_mode:-joint}"
+  case "${policy_mode}" in
+    joint|eef) ;;
+    *)
+      echo "[错误] 未知策略模式: ${policy_mode}" >&2
+      return 1
+      ;;
+  esac
+  local policy_server="${POLICY_SERVER:-127.0.0.1:8000}"
+  printf '%s\n' "${policy_mode}" >"${state_dir}/policy_mode"
+  printf '%s\n' "${policy_server}" >"${state_dir}/policy_server"
+
+  local -a components=(
+    can_bringup
+    arm_policy
+    camera_l
+    camera_h
+    camera_r
+    camera_rviz
+    data_collection
+  )
+  local -a titles=(
+    "Bringup All CAN"
+    "OpenArm Policy Inference"
+    "camera_l - D405"
+    "camera_h - D435I"
+    "camera_r - D405"
+    "Cameras + Robot RViz"
+    "Data Collection"
+  )
+  prepare_for_policy_stack || return 1
+  ensure_can_passwordless_sudo || return 1
+  echo "[INFO] 策略推理：CAN → bringup+policy → 相机 → 采集（同一终端多 tab）。"
+  echo "[提示] 请先在另一个终端启动 server:"
+  echo "       bash ${project_dir}/deploy/openpi/scripts/serve_local.sh ${policy_mode} 8000"
+  echo "[提示] 首次建议先用 --dry-run；策略终端按 Enter 使能，q 退出。"
+  start_components_window components titles "策略推理" 0
+}
+
 # 14：数据回放（同一终端多 tab）
 start_data_replay_stack_window() {
   local -a components=(
     can_bringup
     chassis_driver
     arm_bringup_fp
+    gripper_cmd
     camera_l
     camera_h
     camera_r
@@ -754,6 +859,7 @@ start_data_replay_stack_window() {
     "Bringup All CAN"
     "Ranger Mini Driver"
     "OpenArm FP Driver (Replay)"
+    "Gripper Cmd"
     "camera_l - D405"
     "camera_h - D435I"
     "camera_r - D405"
@@ -806,7 +912,7 @@ stop_arm_command_publishers() {
   while read -r pid; do
     [[ "${pid}" =~ ^[0-9]+$ ]] || continue
     pids+=("${pid}")
-  done < <(pgrep -f 'openarm_vr_ik_teleop[.]ik_teleop_node|data_collection/replay[.]py' 2>/dev/null || true)
+  done < <(pgrep -f 'openarm_vr_ik_teleop[.]ik_teleop_node|data_collection/replay[.]py|openarm_policy_client[/.]policy_client_node' 2>/dev/null || true)
 
   ((${#pids[@]})) || return 0
 
@@ -827,6 +933,15 @@ stop_arm_command_publishers() {
 }
 
 return_arms_home_if_needed() {
+  # 策略推理由 launch_policy.sh 自己负责停节点并回 home；先整体停它，
+  # 避免菜单的 go_home 与策略节点的回 home 同时抢控制器。
+  if component_is_running arm_policy; then
+    echo "[INFO] 先停止策略推理（由 launch_policy.sh 回 home）..."
+    stop_component "${state_dir}/arm_policy.pid"
+    mkdir -p "${state_dir}"
+    printf '%s\n' "1" >"${state_dir}/home_done"
+    return 0
+  fi
   # 必须在杀掉 bringup 之前调用，否则 forward_position 已死，无法回 home。
   if ! component_is_running arm_vr \
     && ! component_is_running arm_bringup \
@@ -864,9 +979,9 @@ stop_component() {
     mapfile -t targets < <(collect_process_tree "${pid}")
     pgid="$(ps -o pgid= -p "${pid}" 2>/dev/null | tr -d ' ' || true)"
 
-    if [[ "${component}" == "arm_vr" ]]; then
-      # 不要先杀进程组：否则 bringup 与 ik 同时死，回 home 无效。
-      # 只对入口进程发 INT，让 launch_vr_teleop 的 trap 再停子进程。
+    if [[ "${component}" == "arm_vr" || "${component}" == "arm_policy" ]]; then
+      # 不要先杀进程组：否则 bringup 与控制节点同时死，回 home 无效。
+      # 只对入口进程发 INT，让 launch_* 的 trap 再停子进程。
       kill -INT "${pid}" 2>/dev/null || true
       wait_loops=100
     else
@@ -917,6 +1032,7 @@ stop_all() {
     "${state_dir}/data_replay.pid" \
     "${state_dir}/data_collection.pid" \
     "${state_dir}/arm_vr.pid" \
+    "${state_dir}/arm_policy.pid" \
     "${state_dir}"/*.pid; do
     [[ -f "${f}" ]] || continue
     [[ "${f}" == "${state_dir}/menu.pid" ]] && continue
@@ -972,6 +1088,7 @@ show_menu() {
  12. 全身 VR 遥操作
  13. 数据采集
  14. 数据回放
+ 15. 策略推理（joint/eef）
 
 【分布步骤】
   1. 安装 CAN 绑定（仅首次）
@@ -989,6 +1106,7 @@ show_menu() {
 提示：首次 CAN 会要一次 sudo 密码以安装免密，之后启动不再询问。
 提示：VR 臂启动到 hands_up，握把跟随；X/A=复位；结束或按 0 时回 home。
 提示：回放(14)勿与 VR/MoveIt 同时开；采集数据在 datasets/。
+提示：策略推理(15)需先在另一个终端启动 policy server；建议先 --dry-run。
 提示：启动真机前请确认急停、CAN 接口及工作空间安全。
 EOF
 }
@@ -1026,7 +1144,7 @@ trap 'stop_all; exit 130' INT TERM
 
 while true; do
   show_menu
-  read -r -p "请输入序号 [0-9,11-14]：" choice
+  read -r -p "请输入序号 [0-9,11-15]：" choice
 
   case "${choice}" in
     11)
@@ -1041,6 +1159,9 @@ while true; do
     14)
       start_data_replay_stack_window
       ;;
+    15)
+      start_policy_stack_window
+      ;;
     1)
       ensure_can_passwordless_sudo || continue
       start_terminal can_install "Install CAN Bindings"
@@ -1050,15 +1171,15 @@ while true; do
       start_terminal can_bringup "Bringup All CAN"
       ;;
     3)
-      if component_is_running arm_vr || component_is_running arm_bringup_fp || component_is_running data_replay; then
-        echo "[错误] VR/回放相关驱动已运行；请先输入 0 关闭，避免重复占用机械臂。"
+      if component_is_running arm_vr || component_is_running arm_bringup_fp || component_is_running data_replay || component_is_running arm_policy; then
+        echo "[错误] VR/回放/策略相关驱动已运行；请先输入 0 关闭，避免重复占用机械臂。"
       else
         start_terminal arm_bringup "OpenArm Driver"
       fi
       ;;
     4)
-      if component_is_running arm_vr || component_is_running data_replay; then
-        echo "[错误] 机械臂 VR 或数据回放已运行；请先输入 0 关闭。"
+      if component_is_running arm_vr || component_is_running data_replay || component_is_running arm_policy; then
+        echo "[错误] 机械臂 VR/数据回放/策略推理已运行；请先输入 0 关闭。"
       elif ! component_is_running arm_bringup; then
         echo "[错误] 尚未启动机械臂驱动；请先输入 3。"
       else

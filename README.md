@@ -18,7 +18,7 @@
 
 > **安全**：首次启动真机前请释放急停、架空底盘、清空机械臂工作空间，并准备随时断电。在 CAN 接口、机械零位和电机 ID 未确认前，不要启动真实硬件。
 
-日常推荐入口：先 [§1](#1-仿真--真机运行前联机-pc-service-与-pico) 联机 PC Service / PICO，再 [§2 快捷启动](#2-快捷启动控制菜单) — [`control_menu.sh`](openarm_ws/scripts/control_menu.sh)（11–14）。环境搭建见 [§3](#3-系统要求) 起。
+日常推荐入口：先 [§1](#1-仿真--真机运行前联机-pc-service-与-pico) 联机 PC Service / PICO，再 [§2 快捷启动](#2-快捷启动控制菜单) — [`control_menu.sh`](openarm_ws/scripts/control_menu.sh)（11–15）。环境搭建见 [§3](#3-系统要求) 起。
 
 ---
 
@@ -118,6 +118,7 @@ cd ~/Medibot_openarm
  12. 全身 VR 遥操作
  13. 数据采集
  14. 数据回放
+ 15. 策略推理（joint/eef）
 
 【分布步骤】
   1. 安装 CAN 绑定（仅首次）
@@ -131,12 +132,13 @@ cd ~/Medibot_openarm
   9. 启动 camera+rviz 可视化
   0. 关闭本菜单启动的全部终端并退出
 ------------------------------------------
-推荐：日常用 11（仅首次）/12/13/14；需拆分时再用 1–9。
-提示：CAN 建议先配免密 sudo（见 §7）；菜单 1/2/11–14 会在主窗口安装一次，之后不再要密码。
+推荐：日常用 11（仅首次）/12/13/14；策略推理用 15；需拆分时再用 1–9。
+提示：CAN 建议先配免密 sudo（见 §7）；菜单 1/2/11–15 会在主窗口安装一次，之后不再要密码。
 提示：VR 臂启动到 hands_up，握把跟随；X/A=复位；结束或按 0 时回 home。
-提示：回放(14)勿与 VR/MoveIt 同时开；采集数据在 datasets/。
+提示：回放(14)勿与 VR/MoveIt/策略(15) 同时开；采集数据在 datasets/。
+提示：策略推理(15)需先在另一终端启动 policy server；建议先 --dry-run。
 提示：启动真机前请确认急停、CAN 接口及工作空间安全。
-请输入序号 [0-9,11-14]：
+请输入序号 [0-9,11-15]：
 ```
 
 | 序号 | 作用 |
@@ -145,6 +147,7 @@ cd ~/Medibot_openarm
 | **12** | 全身 VR（CAN + 臂 VR + 底盘 VR） |
 | **13** | 数据采集（VR + 相机 + 采集脚本） |
 | **14** | 数据回放（底盘 + FP 驱动 + 相机 + RViz + replay） |
+| **15** | 策略推理（joint/eef；CAN + bringup + policy + 相机 + 采集） |
 | **1–9** | 分布步骤拆分调试 |
 | **0** | 关闭本菜单启动的全部终端 |
 
@@ -152,7 +155,9 @@ cd ~/Medibot_openarm
 
 - CAN 免密见 §7 `install_passwordless_sudo.sh`。
 - 采集/回放请用 **13 / 14**；数据写入 `datasets/`。
-- 回放勿与 VR（5/12/13）或 MoveIt（4）同时开。
+- 回放勿与 VR（5/12/13）、MoveIt（4）或策略推理（15）同时开。
+- 策略推理（15）需先在另一终端启动 policy server；先 `--dry-run`，用法见
+  [`openarm_ws/src/policy/openarm_policy_client/README.md`](openarm_ws/src/policy/openarm_policy_client/README.md)。
 - VR 臂：启动后到 `hands_up`，握把跟随（缓入）；**X**=左臂、**A**=右臂复位；结束或按 **0** 时回 `home`。
 
 ---
@@ -1003,8 +1008,15 @@ python data_collection/data_collection.py
 | `data/demo_0/observations/qvel` | 同上速度 |
 | `data/demo_0/observations/eef` | 左右末端各 xyz+quat（14） |
 | `data/demo_0/observations/odom` | 底盘里程计 13 维 |
-| `data/demo_0/observations/cmd_vel` / `actions_base` | 底盘速度命令 6 维 |
+| `data/demo_0/observations/cmd_vel` | 底盘速度命令 6 维（底盘的实际下发命令就是这条流） |
 | `data/demo_0/observations/images/{head,left_wrist,right_wrist}` | JPEG |
+| `data/demo_0/actions` | **实际下发命令**（臂 rad + 夹爪 m），含回 hands_up / 回 home 段 |
+| `data/demo_0/actions_eef` | 命令侧末端位姿（`FK(actions)`），与 `observations/eef` 相减即跟踪 gap |
+| `data/demo_0/actions_eef_intent` | IK **目标**末端位姿（世界系、xyzw）；仅握把跟踪时有效，无效帧为 NaN |
+| `data/demo_0/actions_eef_intent_valid` | 每侧是否有真实笛卡尔目标（`[左,右]`） |
+| `meta/{cmd_age, intent_age, action_sources, wall_clock_start, schema_version}` | 命令/意图新鲜度、来源、墙钟起点、schema 版本 |
+
+> **注意**：`actions` 是"实际下发值"，不是观测副本。旧数据（`schema_version=1.0`）的 `actions` 实为实测 `qpos`，两者语义不同、不可混用；采集前请看 [`data_collection/README.md`](data_collection/README.md) 的采集 SOP 与落盘自检。
 
 ### 12.2 回放
 
@@ -1031,7 +1043,10 @@ python data_collection/replay.py
 ```
 
 - 输入列表下标或 `episode_N` 编号；Enter = 最新  
-- **SPACE**：播放 / 暂停；**ESC**：退出（默认回 home）  
+- **schema 1.1**（当前数据）：`actions` 是实际下发命令，回放直接照发、不做平移，落点与示教一致  
+- **schema 1.0**（旧数据）：`actions` 实为实测 `qpos`，回放做 hands_up 锚定近似——摆幅压缩约 0.83、末端偏差约 10 cm，仅可用于临时复现  
+- 播放前停在该 episode 的第一帧命令处；播完或退出再回到 **hands_up**
+- **SPACE**：播放 / 暂停；播完或 **ESC** 退出时回到 **hands_up**，不回全零 home  
 - 底盘 `/cmd_vel` 限幅与 VR 一致：线速度 0.1 m/s，角速度 0.2 rad/s  
 - 跳过选择：`--latest` 或 `--replay-hdf5-path datasets/episode_0.hdf5`
 

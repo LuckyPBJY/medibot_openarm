@@ -117,6 +117,20 @@ fi
 _FAKE_ARG="true"
 $USE_FAKE || _FAKE_ARG="false"
 
+# 独占性检查：回放或另一个 ik_teleop 在跑时拒绝启动，避免抢控制器/夹爪高频开合
+if pgrep -f "data_collection/replay[.]py" >/dev/null; then
+  echo "[ERROR] 检测到 replay.py 在运行，与 VR 遥操作冲突；请先结束回放（ESC/Ctrl+C）。" >&2
+  exit 1
+fi
+if pgrep -f "openarm_vr_ik_teleop[.]ik_teleop_node" >/dev/null; then
+  echo "[ERROR] 已有 ik_teleop 在运行；请先结束旧实例，避免两个命令源同时控制机械臂。" >&2
+  exit 1
+fi
+if pgrep -f "openarm_policy_client[/.]policy_client_node" >/dev/null; then
+  echo "[ERROR] 策略推理节点在运行；请先结束策略（菜单 15 / q），避免抢控制器。" >&2
+  exit 1
+fi
+
 # 清理函数：先停 IK 发布，再独占回 home，最后停 bringup。
 # 不可在 IK 仍发布 hands_up 时并行 go_home，否则会剧烈抖动并停在 hands_up。
 _cleanup() {
@@ -135,8 +149,8 @@ _cleanup() {
       bash "${_SCRIPT_DIR}/go_home_arms.sh" || true
     fi
   fi
-  kill ${_BRINGUP_PID:-} ${_XR_PID:-} ${_IK_PID:-} 2>/dev/null || true
-  wait ${_BRINGUP_PID:-} ${_XR_PID:-} ${_IK_PID:-} 2>/dev/null || true
+  kill ${_BRINGUP_PID:-} ${_XR_PID:-} ${_GRIPPER_PID:-} ${_IK_PID:-} 2>/dev/null || true
+  wait ${_BRINGUP_PID:-} ${_XR_PID:-} ${_GRIPPER_PID:-} ${_IK_PID:-} 2>/dev/null || true
   exit 0
 }
 trap _cleanup SIGINT SIGTERM EXIT
@@ -181,6 +195,21 @@ if $START_XR_BRIDGE; then
 else
   echo "[INFO] 跳过 xr_bridge（--no-xr-bridge；请确保外部已启动）"
   sleep 1
+fi
+
+# 2.5 夹爪命令节点（独立进程：action 客户端忙轮询被隔离，不拖慢 50Hz 控制循环）
+_existing_gripper="$(pgrep -f 'openarm_vr_ik_teleop\.gripper_cmd_node' | head -1 || true)"
+if [ -n "${_existing_gripper}" ]; then
+  echo "[WARN] 已有 gripper_cmd_node 在运行（pid ${_existing_gripper}），跳过启动，避免重复发夹爪 goal。"
+  echo "       如需重启，请先关闭旧节点（菜单 0 或 kill ${_existing_gripper}）。"
+else
+  echo "[INFO] 启动 gripper_cmd_node..."
+  (
+    source /opt/ros/humble/setup.bash 2>/dev/null || true
+    source "$_INSTALL/setup.bash"
+    exec "$_PYTHON" -c "from openarm_vr_ik_teleop.gripper_cmd_node import main; main()"
+  ) &
+  _GRIPPER_PID=$!
 fi
 
 # 3. ik_teleop（前台，Ctrl+C 结束全部）

@@ -24,6 +24,7 @@ setup(
         entry_points={
         "console_scripts": [
             "check_urdf_placo = openarm_vr_ik_teleop.check_urdf_placo:main",
+            "gripper_cmd_node = openarm_vr_ik_teleop.gripper_cmd_node:main",
             "ik_teleop_node = openarm_vr_ik_teleop.ik_teleop_node:main",
             "print_frames = openarm_vr_ik_teleop.print_frames:main",
         ],

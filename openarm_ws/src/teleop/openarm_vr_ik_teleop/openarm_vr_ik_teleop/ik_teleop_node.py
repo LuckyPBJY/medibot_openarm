@@ -6,7 +6,9 @@
       /vr/left_grip, /vr/right_grip, /vr/left_gripper, /vr/right_gripper,
       /vr/controller_input
 发布：/left_forward_position_controller/commands, /right_forward_position_controller/commands
-Action：left_gripper_controller, right_gripper_controller (GripperCommand)
+      /gripper/left/command, /gripper/right/command（夹爪目标开口，m）
+夹爪：由独立进程 gripper_cmd_node 转成 GripperCommand 并回发 /gripper/*/issued，
+      避免 ActionClient 的忙轮询线程与 50Hz 控制循环抢 GIL。
 
 启动后插值到 MoveIt「hands_up」，握把激活后从当前末端增量跟随（缓入，避免接手抖动）。
 运行中复位：X=左臂 hands_up，A=右臂 hands_up。
@@ -21,10 +23,8 @@ import time
 import numpy as np
 import placo
 import rclpy
-from control_msgs.action import GripperCommand
 from geometry_msgs.msg import PoseStamped
-from rclpy.action import ActionClient
-from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from sensor_msgs.msg import JointState, Joy
 from std_msgs.msg import Float32, Float64MultiArray
@@ -45,6 +45,12 @@ from openarm_vr_ik_teleop.urdf_utils import (
 
 # 与 openarm_bimanual.srdf group_state 一致
 HANDS_UP_LEFT = np.array([0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+# link7 → hand_tcp 是两条固定关节（+0.1001 m、+0.08 m，均无旋转）。
+# IK 任务帧是 link7，采集侧统一用 hand_tcp，发布意图时必须乘上这个恒定偏移，
+# 否则每条数据会稳定偏 18 cm（并且自检会把它拦下来）。
+T_LINK7_TO_TCP = np.eye(4, dtype=np.float64)
+T_LINK7_TO_TCP[2, 3] = 0.1801
 HANDS_UP_RIGHT = np.array([0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0], dtype=np.float64)
 HOME_LEFT = np.zeros(7, dtype=np.float64)
 HOME_RIGHT = np.zeros(7, dtype=np.float64)
@@ -79,7 +85,6 @@ class IkTeleopNode(Node):
         self.declare_parameter("grip_threshold", 0.9)
         self.declare_parameter("gripper_open_m", 0.044)
         self.declare_parameter("gripper_closed_m", 0.0)
-        self.declare_parameter("gripper_update_throttle_s", 0.1)
         self.declare_parameter("hands_up_duration_s", 2.0)
         self.declare_parameter("home_duration_s", 2.5)
         self.declare_parameter("max_joint_vel_rad_s", 3.0)
@@ -92,7 +97,6 @@ class IkTeleopNode(Node):
         self.grip_threshold = float(os.environ.get("IK_GRIP_THRESHOLD", self.get_parameter("grip_threshold").value))
         self.gripper_open_m = self.get_parameter("gripper_open_m").value
         self.gripper_closed_m = self.get_parameter("gripper_closed_m").value
-        self.gripper_throttle_s = self.get_parameter("gripper_update_throttle_s").value
         self.hands_up_duration_s = float(self.get_parameter("hands_up_duration_s").value)
         self.home_duration_s = float(self.get_parameter("home_duration_s").value)
         self.max_joint_vel = float(self.get_parameter("max_joint_vel_rad_s").value)
@@ -180,30 +184,32 @@ class IkTeleopNode(Node):
             Joy, "/vr/controller_input", self._cb_controller_input, 10
         )
 
-        # 夹爪 action 客户端单独放在一个节点里，并用独立执行器线程 spin。
-        # 原因：rclpy 只要订阅了 gripper action 的 status 话题（ActionClient 内部会订阅），
-        # 执行器就会忙轮询（实测 ~65% 一个核；两个夹爪客户端 ~93%）。
-        # 若与 50Hz 控制循环共用同一个执行器，定时器会被饿死（指令实测掉到 ~6Hz），
-        # 表现就是"刚开始正常、越用机械臂越跟不上"。
-        self._gripper_node = rclpy.create_node("ik_gripper_action_client")
-        self._action_left_gripper = ActionClient(
-            self._gripper_node, GripperCommand, "left_gripper_controller/gripper_cmd"
-        )
-        self._action_right_gripper = ActionClient(
-            self._gripper_node, GripperCommand, "right_gripper_controller/gripper_cmd"
-        )
-        self._gripper_executor = SingleThreadedExecutor()
-        self._gripper_executor.add_node(self._gripper_node)
-        self._gripper_thread = threading.Thread(
-            target=self._spin_gripper_clients, daemon=True
-        )
-        self._gripper_thread.start()
+        # 夹爪 action 客户端已拆到独立进程（gripper_cmd_node.py）：
+        # rclpy 的 ActionClient 会订阅 status 话题导致 executor 忙轮询，
+        # 与 50Hz 控制循环同进程时会抢 GIL，使关节命令偶发迟到 30~180ms。
+        # 本节点只发布目标开口，由独立节点统一转成 GripperCommand 并回发 issued 值。
 
         self.pub_left_cmd = self.create_publisher(
             Float64MultiArray, "/left_forward_position_controller/commands", 10
         )
         self.pub_right_cmd = self.create_publisher(
             Float64MultiArray, "/right_forward_position_controller/commands", 10
+        )
+        # 夹爪目标开口（m）。遥操作 / 回放 / 推理统一发到这两个话题，
+        # 由 gripper_cmd_node 负责限幅、节流、发 action，并回发实际下发值。
+        self.pub_left_gripper_cmd = self.create_publisher(
+            Float32, "/gripper/left/command", 10
+        )
+        self.pub_right_gripper_cmd = self.create_publisher(
+            Float32, "/gripper/right/command", 10
+        )
+        # IK 目标位姿（人意图经重定向/滤波后、在 TCP 空间的表达），供数据采集记录。
+        # 只在真的存在笛卡尔目标时发布；未发布的帧由采集端按 age 判为无效。
+        self.pub_left_tcp = self.create_publisher(
+            PoseStamped, "/vr/left_tcp_target", 10
+        )
+        self.pub_right_tcp = self.create_publisher(
+            PoseStamped, "/vr/right_tcp_target", 10
         )
 
         self._left_pose = None
@@ -212,10 +218,6 @@ class IkTeleopNode(Node):
         self._right_grip = 0.0
         self._left_gripper = 0.0
         self._right_gripper = 0.0
-        self._last_left_gripper_goal = None
-        self._last_right_gripper_goal = None
-        self._last_left_gripper_time = 0.0
-        self._last_right_gripper_time = 0.0
 
         self.timer = self.create_timer(self.dt, self._timer_callback)
         self.get_logger().info(
@@ -447,30 +449,6 @@ class IkTeleopNode(Node):
             self.timer.cancel()
         except Exception:
             pass
-        try:
-            self._gripper_executor.shutdown(timeout_sec=0.5)
-        except Exception:
-            pass
-
-    def destroy_gripper_node(self) -> None:
-        """释放为夹爪 action 客户端单独创建的节点。"""
-        try:
-            self._gripper_executor.shutdown(timeout_sec=0.5)
-        except Exception:
-            pass
-        try:
-            self._gripper_node.destroy_node()
-        except Exception:
-            pass
-
-    def _spin_gripper_clients(self) -> None:
-        """独立线程里 spin 夹爪 action 客户端节点，避免拖慢主控制循环。"""
-        while rclpy.ok() and not self._shutting_down:
-            try:
-                self._gripper_executor.spin_once(timeout_sec=0.05)
-            except Exception:
-                break
-
     def go_home_blocking(self) -> None:
         """退出前将双臂插值到 MoveIt home（全零），阻塞直到完成。"""
         if self._shutting_down:
@@ -507,21 +485,15 @@ class IkTeleopNode(Node):
         """将 0~1 扳机值映射为夹爪开口 (m)。按下扳机(1)=闭合，松开(0)=全开。"""
         return self.gripper_closed_m + (1.0 - value) * (self.gripper_open_m - self.gripper_closed_m)
 
-    def _send_gripper_goal(self, client, value: float, last_goal, last_time: float) -> tuple:
-        """按节流发送夹爪目标。返回 (new_last_goal, new_last_time)。"""
-        pos = self._gripper_value_to_position(value)
-        now = self.get_clock().now().nanoseconds / 1e9
-        dt = now - last_time
-        changed = last_goal is None or abs(pos - last_goal) > 0.002
-        if not changed and dt < self.gripper_throttle_s:
-            return last_goal, last_time
-        if not client.server_is_ready():
-            return last_goal, last_time
-        goal_msg = GripperCommand.Goal()
-        goal_msg.command.position = pos
-        goal_msg.command.max_effort = 0.0
-        client.send_goal_async(goal_msg)
-        return pos, now
+    def _publish_gripper_command(self, side: str, trigger: float) -> None:
+        """把 0~1 扳机值映射为目标开口并发布。
+
+        限幅、节流、发 action、回发 issued 值都由独立进程 gripper_cmd_node 负责。
+        """
+        msg = Float32()
+        msg.data = float(self._gripper_value_to_position(float(trigger)))
+        pub = self.pub_left_gripper_cmd if side == "left" else self.pub_right_gripper_cmd
+        pub.publish(msg)
 
     def _get_ee_pose(self, link: str):
         """获取末端 link 的世界位姿 (xyz, quat_wxyz)。"""
@@ -556,6 +528,27 @@ class IkTeleopNode(Node):
             z = 0.25 * s
         return xyz, np.array([w, x, y, z])
 
+    def _publish_tcp_target(self, side: str, T_link7: np.ndarray) -> None:
+        """把 link7 的 IK 目标换算成 hand_tcp 位姿并发布（world 帧，xyzw）。
+
+        仅在有真实笛卡尔目标时调用；回 hands_up / home / hold 阶段不发布，
+        采集端据此把这些帧标为 intent 无效（而不是记一个假目标）。
+        """
+        T = np.asarray(T_link7, dtype=np.float64) @ T_LINK7_TO_TCP
+        w, x, y, z = quat_from_rot(T[:3, :3])
+        msg = PoseStamped()
+        msg.header.frame_id = "world"
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.pose.position.x = float(T[0, 3])
+        msg.pose.position.y = float(T[1, 3])
+        msg.pose.position.z = float(T[2, 3])
+        msg.pose.orientation.x = float(x)
+        msg.pose.orientation.y = float(y)
+        msg.pose.orientation.z = float(z)
+        msg.pose.orientation.w = float(w)
+        pub = self.pub_left_tcp if side == "left" else self.pub_right_tcp
+        pub.publish(msg)
+
     def _process_controller_pose(
         self, ctrl_xyz, ctrl_quat,
         ref_ee_xyz, ref_ee_quat,
@@ -576,14 +569,8 @@ class IkTeleopNode(Node):
     def _timer_callback(self):
         if self._shutting_down:
             return
-        self._last_left_gripper_goal, self._last_left_gripper_time = self._send_gripper_goal(
-            self._action_left_gripper, self._left_gripper,
-            self._last_left_gripper_goal, self._last_left_gripper_time,
-        )
-        self._last_right_gripper_goal, self._last_right_gripper_time = self._send_gripper_goal(
-            self._action_right_gripper, self._right_gripper,
-            self._last_right_gripper_goal, self._last_right_gripper_time,
-        )
+        self._publish_gripper_command("left", self._left_gripper)
+        self._publish_gripper_command("right", self._right_gripper)
 
         left_homing = self._update_hands_up("left")
         right_homing = self._update_hands_up("right")
@@ -648,6 +635,7 @@ class IkTeleopNode(Node):
             T[:3, 3] = target_xyz
             self.left_task.T_world_frame = T
             self.left_task.configure("left_ee", "soft", 1.0)
+            self._publish_tcp_target("left", T)
         else:
             T = self.robot.get_T_world_frame("openarm_left_link7")
             self.left_task.T_world_frame = T
@@ -682,6 +670,7 @@ class IkTeleopNode(Node):
             T[:3, 3] = target_xyz
             self.right_task.T_world_frame = T
             self.right_task.configure("right_ee", "soft", 1.0)
+            self._publish_tcp_target("right", T)
         else:
             T = self.robot.get_T_world_frame("openarm_right_link7")
             self.right_task.T_world_frame = T
@@ -752,10 +741,6 @@ def main(args=None):
         # 这里若再插值，会与 go_home_arms 抢 /commands，表现为剧烈抖动并停在 hands_up。
         try:
             node.stop_publishing()
-        except Exception:
-            pass
-        try:
-            node.destroy_gripper_node()
         except Exception:
             pass
         node.destroy_node()

@@ -4,10 +4,10 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 script_path="${script_dir}/$(basename "${BASH_SOURCE[0]}")"
 project_dir="$(cd "${script_dir}/../.." && pwd)"
 workspace_dir="${project_dir}/openarm_ws"
-state_dir="/tmp/medibot-openarm-control-${UID}"
+state_dir="${MEDIBOT_MENU_STATE_DIR:-/tmp/medibot-openarm-control-${UID}}"
+source "${script_dir}/runtime.sh"
+source "${script_dir}/terminal.sh"
 title_prefix="Medibot "
-shell_type="${SHELL##*/}"
-[[ -n "${shell_type}" ]] || shell_type=bash
 
 usage() {
   cat <<'EOF'
@@ -178,17 +178,49 @@ ensure_can_passwordless_sudo() {
   return 0
 }
 
+run_arm_launcher() (
+  "$@" <&0 &
+  local launcher_pid=$!
+  trap 'kill -TERM "$launcher_pid" 2>/dev/null || true' INT TERM HUP
+  local status=0
+  while true; do
+    wait "$launcher_pid"
+    status=$?
+    kill -0 "$launcher_pid" 2>/dev/null || break
+  done
+  case "$status" in
+    129|130|143) return 0 ;;
+    *) return "$status" ;;
+  esac
+)
+
 run_component() {
   local component="${1:-}"
   local pid_file="${state_dir}/${component}.pid"
   local status=0
 
   mkdir -p "${state_dir}"
-  # 若外层启动脚本已写入 PID，则保留；否则记录当前进程。
-  if [[ ! -f "${pid_file}" ]]; then
-    printf '%s\n' "$$" >"${pid_file}"
-  fi
 
+  # CAN 配置和 PC Service 使用宿主机。ROS 标签页使用同一局域网与桌面会话。
+  case "${component}" in
+    can_install|can_bringup|pc_service) ;;
+    *)
+      export MEDIBOT_MENU_STATE_DIR="${state_dir}"
+      if medibot_has_isolated_ros "${project_dir}"; then
+        local startup_log="${state_dir}/${component}.startup.log"
+        : >"${startup_log}"
+        (medibot_enter_ros "${project_dir}" /bin/bash "${script_path}" --run-component "${component}") \
+          2> >(tee -a "${startup_log}" >&2) || status=$?
+        if (( status != 0 )); then
+          echo "[错误] ${component} 退出，启动日志：${startup_log}" >&2
+          keep_terminal_open "${status}"
+        fi
+        return
+      fi
+      ;;
+  esac
+
+  printf '%s\n' "$$" "$(process_start_ticks "$$")" >"${pid_file}"
   case "${component}" in
     can_install)
       echo "[INFO] 安装 CAN 持久绑定（udev，通常只需一次）..."
@@ -274,7 +306,7 @@ run_component() {
       echo "[INFO] 启动真实双臂 VR 遥操作（使用外部 XR bridge）..."
       wait_for_can_interface can0 peak_usb || keep_terminal_open 1
       wait_for_can_interface can1 peak_usb || keep_terminal_open 1
-      "${script_dir}/teleop/launch_vr_teleop.sh" \
+      run_arm_launcher "${script_dir}/teleop/launch_vr_teleop.sh" \
         --real --bimanual --skip-check --no-xr-bridge || status=$?
       ;;
 
@@ -287,7 +319,7 @@ run_component() {
       [[ -f "${state_dir}/policy_server" ]] && read -r policy_server <"${state_dir}/policy_server"
       echo "[INFO] 启动策略推理: mode=${policy_mode}, server=${policy_server}"
       echo "[提示] 确认策略 server 已启动；默认需要在本终端按 Enter 使能。"
-      "${script_dir}/policy/launch_policy.sh" "${policy_mode}" \
+      run_arm_launcher "${script_dir}/policy/launch_policy.sh" "${policy_mode}" \
         --server "${policy_server}" --skip-check || status=$?
       ;;
 
@@ -327,50 +359,14 @@ run_component() {
       ros2 launch rbm_base_control base_controller.launch.py || status=$?
       ;;
 
-    camera_l)
+    camera_l|camera_h|camera_r)
       load_ros_environment || keep_terminal_open 1
-      echo "[INFO] 启动左腕 D405..."
-      # D405 无 RGB。对齐头部 D435I：brightness=10，关 AE，曝光/增益按现场亮度对齐头部。
-      ros2 launch realsense2_camera rs_launch.py \
-        camera_name:=camera_l \
-        depth_module.color_profile:=640x480x30 \
-        depth_module.enable_auto_exposure:=false \
-        depth_module.exposure:=10000 \
-        depth_module.gain:=32 \
-        depth_module.brightness:=10 \
-        enable_depth:=false \
-        initial_reset:=true \
-        serial_no:=_260322278361 || status=$?
-      ;;
-
-    camera_h)
-      load_ros_environment || keep_terminal_open 1
-      sleep 1
-      echo "[INFO] 启动胸前 D435I..."
-      ros2 launch realsense2_camera rs_launch.py \
-        camera_name:=camera_h \
-        rgb_camera.color_profile:=1280x720x30 \
-        rgb_camera.brightness:=10 \
-        enable_depth:=false \
-        initial_reset:=true \
-        serial_no:=_134222076235 || status=$?
-      ;;
-
-    camera_r)
-      load_ros_environment || keep_terminal_open 1
-      sleep 2
-      echo "[INFO] 启动右腕 D405..."
-      # D405 无 RGB。对齐头部 D435I：brightness=10，关 AE，曝光/增益按现场亮度对齐头部。
-      ros2 launch realsense2_camera rs_launch.py \
-        camera_name:=camera_r \
-        depth_module.color_profile:=640x480x30 \
-        depth_module.enable_auto_exposure:=false \
-        depth_module.exposure:=10000 \
-        depth_module.gain:=32 \
-        depth_module.brightness:=10 \
-        enable_depth:=false \
-        initial_reset:=true \
-        serial_no:=_260322276489 || status=$?
+      local delay=0
+      case "${component}" in
+        camera_h) delay=1 ;;
+        camera_r) delay=2 ;;
+      esac
+      "${script_dir}/sensors/realsense.sh" --camera "${component}" "${delay}" || status=$?
       ;;
 
     camera_rviz)
@@ -449,15 +445,33 @@ pid_is_running() {
   [[ "${pid}" =~ ^[0-9]+$ ]] && kill -0 "${pid}" 2>/dev/null
 }
 
+process_start_ticks() {
+  local pid="$1" stat_line
+  local -a fields
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  read -r stat_line 2>/dev/null <"/proc/${pid}/stat" || return 1
+  read -ra fields <<< "${stat_line##*) }"
+  [[ "${fields[0]:-}" != Z && -n "${fields[19]:-}" ]] || return 1
+  printf '%s\n' "${fields[19]}"
+}
+
+read_component_pid() {
+  local pid_file="$1" pid="" recorded_ticks="" current_ticks
+  [[ -f "$pid_file" ]] || return 1
+  {
+    read -r pid
+    read -r recorded_ticks || true
+  } <"$pid_file"
+  current_ticks="$(process_start_ticks "$pid")" || return 1
+  [[ -z "$recorded_ticks" || "$recorded_ticks" == "$current_ticks" ]] || return 1
+  printf '%s\n' "$pid"
+}
+
 component_is_running() {
   local component="$1"
   local pid_file="${state_dir}/${component}.pid"
-  local pid=""
 
-  [[ -f "${pid_file}" ]] || return 1
-  read -r pid <"${pid_file}" || true
-
-  if pid_is_running "${pid}"; then
+  if read_component_pid "${pid_file}" >/dev/null; then
     return 0
   fi
 
@@ -472,12 +486,9 @@ wait_for_component_pid() {
   local pid=""
 
   for _ in {1..50}; do
-    if [[ -f "${pid_file}" ]]; then
-      read -r pid <"${pid_file}" || true
-      if pid_is_running "${pid}"; then
-        echo "[已启动] ${title}（PID=${pid}）"
-        return 0
-      fi
+    if pid="$(read_component_pid "${pid_file}")"; then
+      echo "[已启动] ${title}（PID=${pid}）"
+      return 0
     fi
     sleep 0.1
   done
@@ -486,144 +497,82 @@ wait_for_component_pid() {
   return 1
 }
 
+open_component_terminal() {
+  local component="$1" title="$2" previous="${3:-}"
+  local terminal_environment=""
+  local pid_file="${state_dir}/${component}.pid"
+
+  rm -f "${pid_file}" "${state_dir}/${component}.terminal"
+  if ! terminal_environment="$(medibot_open_terminal "${previous}" "${title_prefix}${title}" \
+    "${project_dir}" /bin/bash "${script_path}" --run-component "${component}")"; then
+    echo "[错误] 无法创建终端：${title}" >&2
+    return 1
+  fi
+
+  printf '%s\n' "${title_prefix}${title}" >"${state_dir}/${component}.title"
+  printf '%s\n' "${terminal_environment}" >"${state_dir}/${component}.terminal"
+}
+
 start_terminal() {
   local component="$1"
   local title="$2"
-  local pid_file="${state_dir}/${component}.pid"
-  local title_file="${state_dir}/${component}.title"
-
-  # 清理失效 PID，避免误报“已启动”
-  component_is_running "${component}" >/dev/null || true
 
   if component_is_running "${component}"; then
     echo "[跳过] ${title} 已在运行。"
     return 0
   fi
 
-  rm -f "${pid_file}"
-  printf '%s\n' "${title_prefix}${title}" >"${title_file}"
-
-  # 终端主进程退出后窗口会关闭；不要再 exec 一个空 shell，否则 0 无法关窗。
-  if ! gnome-terminal \
-    --window \
-    --title="${title_prefix}${title}" \
-    --working-directory="${project_dir}" \
-    -- /bin/bash -c "printf '%s\\n' \$\$ > '${pid_file}'; exec /bin/bash '${script_path}' --run-component '${component}'"; then
-    echo "[错误] 无法创建终端：${title}" >&2
-    echo "提示：请在系统桌面终端中运行本菜单，不要只在无显示环境的远程 shell 中运行。" >&2
-    rm -f "${title_file}"
-    return 1
-  fi
-
+  open_component_terminal "${component}" "${title}" || return 1
   wait_for_component_pid "${component}" "${title}"
 }
 
-# 将多个组件放进同一 gnome-terminal 窗口（多 tab）。
-# 参数：组件名数组名、标题数组名、窗口用途说明、是否优先并入已有 VR 窗口。
+# 每次只向 GNOME Terminal 传一个命令，后续标签通过 screen 地址加入同一窗口。
 start_components_window() {
-  local -n _comp_names="$1"
-  local -n _comp_titles="$2"
+  local -n _comp_names="$1" _comp_titles="$2"
   local label="${3:-组件}"
   local prefer_existing_vr_window="${4:-0}"
-  local -a terminal_args=()
-  local first_tab=1
-  local idx=0
-  local component=""
-  local title=""
-  local pid_file=""
-  local title_file=""
-  local started=0
-  local open_new_window=1
+  local previous=""
+  local idx component
+  local -a launched=()
+  local status=0
 
-  if [[ "${prefer_existing_vr_window}" == "1" ]] && vr_teleop_window_active; then
-    open_new_window=0
-    focus_vr_teleop_window || true
+  if [[ "${prefer_existing_vr_window}" == 1 && -f "${state_dir}/vr_teleop_window.active" ]]; then
+    for component in pc_service xr_bridge arm_vr chassis_vr chassis_driver; do
+      if component_is_running "${component}" && [[ -s "${state_dir}/${component}.terminal" ]]; then
+        previous+="$(cat "${state_dir}/${component}.terminal")"$'\n'
+      fi
+    done
   fi
 
   for idx in "${!_comp_names[@]}"; do
     component="${_comp_names[$idx]}"
-    title="${_comp_titles[$idx]}"
-    pid_file="${state_dir}/${component}.pid"
-    title_file="${state_dir}/${component}.title"
-
-    component_is_running "${component}" >/dev/null || true
     if component_is_running "${component}"; then
-      echo "[跳过] ${title} 已在运行。"
+      echo "[跳过] ${_comp_titles[$idx]} 已在运行。"
       continue
     fi
 
-    rm -f "${pid_file}"
-    printf '%s\n' "${title_prefix}${title}" >"${title_file}"
-
-    if (( first_tab )); then
-      if (( open_new_window )); then
-        terminal_args+=(--window)
-      else
-        # 无 --window：新 tab 并入最近的 gnome-terminal（已尝试聚焦 VR 窗口）
-        terminal_args+=(--tab)
-      fi
-      first_tab=0
-    else
-      terminal_args+=(--tab)
+    if ! open_component_terminal "${component}" "${_comp_titles[$idx]}" "${previous}"; then
+      status=1
+      continue
     fi
-
-    # 多 tab 必须用 --command=；若用 -- 会吞掉后续 --tab 参数。
-    terminal_args+=(
-      --title="${title_prefix}${title}"
-      --working-directory="${project_dir}"
-      --command="/bin/bash -c \"printf '%s\\n' \\\$\\\$ > '${pid_file}'; exec /bin/bash '${script_path}' --run-component '${component}'\""
-    )
-    started=1
+    launched+=("${idx}")
+    previous+="$(cat "${state_dir}/${component}.terminal")"$'\n'
   done
 
-  if (( ! started )); then
-    echo "[跳过] ${label}相关组件均已在运行。"
-    return 0
-  fi
-
-  if ! gnome-terminal "${terminal_args[@]}"; then
-    echo "[错误] 无法创建${label}终端窗口。" >&2
-    return 1
-  fi
-
-  # 标记 VR 窗口已创建，便于 5/8 后续并入同一窗口
-  if [[ "${prefer_existing_vr_window}" == "1" ]] || [[ "${label}" == *VR* ]]; then
-    printf '%s\n' "1" >"${state_dir}/vr_teleop_window.active"
-  fi
-
-  for idx in "${!_comp_names[@]}"; do
-    component="${_comp_names[$idx]}"
-    title="${_comp_titles[$idx]}"
-    if [[ -f "${state_dir}/${component}.title" ]]; then
-      wait_for_component_pid "${component}" "${title}" || true
+  if (( ${#launched[@]} == 0 )); then
+    if (( status == 0 )); then
+      echo "[跳过] ${label}相关组件均已在运行。"
     fi
-  done
-}
+    return "${status}"
+  fi
 
-vr_teleop_window_active() {
-  [[ -f "${state_dir}/vr_teleop_window.active" ]] || return 1
-  component_is_running pc_service \
-    || component_is_running xr_bridge \
-    || component_is_running arm_vr \
-    || component_is_running chassis_vr \
-    || component_is_running chassis_driver
-}
-
-focus_vr_teleop_window() {
-  local candidate=""
-  for candidate in \
-    "XRoboToolkit PC Service" \
-    "XR Bridge" \
-    "OpenArm VR Teleoperation" \
-    "Ranger Mini Driver" \
-    "Ranger VR Control"; do
-    if command -v wmctrl >/dev/null 2>&1; then
-      if wmctrl -a "${title_prefix}${candidate}" 2>/dev/null; then
-        return 0
-      fi
-    fi
+  if [[ "${prefer_existing_vr_window}" == 1 || "${label}" == *VR* ]]; then
+    printf '%s\n' 1 >"${state_dir}/vr_teleop_window.active"
+  fi
+  for idx in "${launched[@]}"; do
+    wait_for_component_pid "${_comp_names[$idx]}" "${_comp_titles[$idx]}" || status=1
   done
-  return 1
+  return "${status}"
 }
 
 start_arm_vr_window() {
@@ -909,10 +858,17 @@ stop_arm_command_publishers() {
   local -a pids=()
   local alive=0
 
-  while read -r pid; do
-    [[ "${pid}" =~ ^[0-9]+$ ]] || continue
-    pids+=("${pid}")
-  done < <(pgrep -f 'openarm_vr_ik_teleop[.]ik_teleop_node|data_collection/replay[.]py|openarm_policy_client[/.]policy_client_node' 2>/dev/null || true)
+  local component root_pid command_line
+  for component in arm_vr data_replay arm_policy; do
+    root_pid="$(read_component_pid "${state_dir}/${component}.pid")" || continue
+    while read -r pid; do
+      [[ "$pid" =~ ^[0-9]+$ && -r "/proc/${pid}/cmdline" ]] || continue
+      command_line="$(tr '\0' ' ' <"/proc/${pid}/cmdline" 2>/dev/null)" || continue
+      if [[ "$command_line" =~ openarm_vr_ik_teleop[.]ik_teleop_node|data_collection/replay[.]py|openarm_policy_client[/.]policy_client_node ]]; then
+        pids+=("$pid")
+      fi
+    done < <(collect_process_tree "$root_pid")
+  done
 
   ((${#pids[@]})) || return 0
 
@@ -950,7 +906,7 @@ return_arms_home_if_needed() {
   fi
   stop_arm_command_publishers
   echo "[INFO] 关闭前先将机械臂回到 home（驱动保持运行）..."
-  if ! bash "${script_dir}/teleop/go_home_arms.sh"; then
+  if ! MEDIBOT_MENU_STATE_DIR="${state_dir}" /bin/bash "${script_dir}/teleop/go_home_arms.sh"; then
     echo "[警告] 回 home 失败或超时，将继续关闭终端。" >&2
     return 1
   fi
@@ -974,18 +930,30 @@ stop_component() {
   title_file="${state_dir}/${component}.title"
   [[ -f "${title_file}" ]] && read -r title <"${title_file}" || true
 
-  read -r pid <"${pid_file}" 2>/dev/null || true
-  if pid_is_running "${pid}"; then
+  if pid="$(read_component_pid "${pid_file}")"; then
     mapfile -t targets < <(collect_process_tree "${pid}")
     pgid="$(ps -o pgid= -p "${pid}" 2>/dev/null | tr -d ' ' || true)"
 
     if [[ "${component}" == "arm_vr" || "${component}" == "arm_policy" ]]; then
-      # 不要先杀进程组：否则 bringup 与控制节点同时死，回 home 无效。
-      # 只对入口进程发 INT，让 launch_* 的 trap 再停子进程。
-      kill -INT "${pid}" 2>/dev/null || true
-      wait_loops=100
+      local launcher="${script_dir}/teleop/launch_vr_teleop.sh"
+      if [[ "${component}" == arm_policy ]]; then
+        launcher="${script_dir}/policy/launch_policy.sh"
+      fi
+      local launcher_pid=""
+      for target in "${targets[@]}"; do
+        local -a process_args=()
+        if [[ -r "/proc/${target}/cmdline" ]]; then
+          mapfile -d '' -t process_args 2>/dev/null <"/proc/${target}/cmdline" || true
+        fi
+        if [[ "${process_args[1]:-}" == "$launcher" || "${process_args[0]:-}" == "$launcher" ]]; then
+          launcher_pid="$target"
+          break
+        fi
+      done
+      kill -TERM "${launcher_pid:-$pid}" 2>/dev/null || true
+      wait_loops=300
     else
-      if [[ "${pgid}" =~ ^[0-9]+$ ]]; then
+      if [[ "${pgid}" == "${pid}" ]]; then
         kill -TERM -- "-${pgid}" 2>/dev/null || true
       fi
       if ((${#targets[@]})); then
@@ -998,7 +966,7 @@ stop_component() {
       sleep 0.1
     done
 
-    if [[ "${pgid}" =~ ^[0-9]+$ ]]; then
+    if [[ "${pgid}" == "${pid}" ]]; then
       kill -KILL -- "-${pgid}" 2>/dev/null || true
     fi
 
@@ -1010,7 +978,7 @@ stop_component() {
   fi
 
   close_terminal_by_title "${title}"
-  rm -f "${pid_file}" "${title_file}"
+  rm -f "${pid_file}" "${title_file}" "${state_dir}/${component}.terminal"
 }
 
 stop_all() {
@@ -1053,7 +1021,7 @@ stop_all() {
     close_terminal_by_title "${title}"
     rm -f "${title_file}"
   done
-  rm -f "${state_dir}/vr_teleop_window.active" "${state_dir}/home_done"
+  rm -f "${state_dir}"/*.terminal "${state_dir}/vr_teleop_window.active" "${state_dir}/home_done"
   shopt -u nullglob
   echo "[INFO] 已全部关闭。"
 }
@@ -1144,7 +1112,7 @@ trap 'stop_all; exit 130' INT TERM
 
 while true; do
   show_menu
-  read -r -p "请输入序号 [0-9,11-15]：" choice
+  read -r -p "请输入序号 [0-9,11-15]：" choice || break
 
   case "${choice}" in
     11)

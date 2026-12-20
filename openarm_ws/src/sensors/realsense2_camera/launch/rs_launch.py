@@ -90,6 +90,8 @@ configurable_parameters = [{'name': 'camera_name',                  'default': '
                            {'name': 'hdr_merge.enable',             'default': 'false', 'description': 'hdr_merge filter enablement flag'},
                            {'name': 'wait_for_device_timeout',      'default': '-1.', 'description': 'Timeout for waiting for device to connect (Seconds)'},
                            {'name': 'reconnect_timeout',            'default': '6.', 'description': 'Timeout(seconds) between consequtive reconnection attempts'},
+                           {'name': 'standalone_color_timeout_s',   'default': '0.0', 'description': 'Restart standalone node on color timeout; 0 disables watchdog'},
+                           {'name': 'camera_respawn_delay',         'default': '0.0', 'description': 'Seconds before restarting the standalone node; 0 disables respawn'},
                            {'name': 'base_frame_id',                'default': 'link', 'description': 'Root frame of the sensors transform tree'},
                            {'name': 'tf_prefix',                    'default': '', 'description': 'prefix to be prepended to all frame IDs'},
                            {'name': 'decimation_filter.filter_magnitude', 'default': '2', 'description': 'decimation filter magnitude'},
@@ -133,6 +135,7 @@ def launch_setup(context, params, param_name_suffix=''):
     use_lifecycle_node = lifecycle_params.get("use_lifecycle_node", False)
 
     _output = LaunchConfiguration('output' + param_name_suffix)
+    respawn_delay = float(LaunchConfiguration('camera_respawn_delay' + param_name_suffix).perform(context))
     
     # Dynamically choose Node or LifecycleNode
     node_action = launch_ros.actions.LifecycleNode if use_lifecycle_node else launch_ros.actions.Node
@@ -155,6 +158,8 @@ def launch_setup(context, params, param_name_suffix=''):
             output=_output,
             arguments=['--ros-args', '--log-level', LaunchConfiguration('log_level' + param_name_suffix)],
             emulate_tty=True,
+            respawn=respawn_delay > 0 and not use_lifecycle_node,
+            respawn_delay=respawn_delay,
             )
     ]
 

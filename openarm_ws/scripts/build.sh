@@ -4,6 +4,9 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 workspace_dir="$(cd "${script_dir}/.." && pwd)"
+project_dir="$(cd "${workspace_dir}/.." && pwd)"
+source "${script_dir}/runtime.sh"
+medibot_enter_ros "${project_dir}" /bin/bash "${script_dir}/build.sh" "$@"
 cd "$workspace_dir"
 
 # ROS Humble's rosidl stack needs the system Python/empy pair.

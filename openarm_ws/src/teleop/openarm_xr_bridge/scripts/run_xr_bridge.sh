@@ -10,8 +10,5 @@ if [ -z "$AMENT_PREFIX_PATH" ]; then
   source /opt/ros/humble/setup.bash 2>/dev/null || true
   source "$_install_root/setup.bash"
 fi
-_PYTHON="${CONDA_PREFIX:-}/bin/python3"
-if [ ! -x "$_PYTHON" ]; then
-  _PYTHON="$(command -v python3)"
-fi
+_PYTHON="$(command -v python3)"
 exec "$_PYTHON" -c "from openarm_xr_bridge.xr_bridge_node import main; main()"

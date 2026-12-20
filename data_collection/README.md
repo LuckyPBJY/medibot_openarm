@@ -30,6 +30,10 @@ pip install h5py opencv-python pyyaml
 
 命令通道拿不到数据时，帧会被跳过、episode 会被拒绝保存——这是刻意的：没有命令的数据无法用于训练"给出动作"的策略。
 
+相机与 CAN 适配器应接到不同的 USB Hub 或电脑直连口。若多路 `recv` 同时停止增长，可用 `lsusb -t` 检查接线，再用内核日志核对 USB 断连。RSUSB 模式下，已出图的相机持续 5 秒没有彩色帧时，相机进程会退出，并由启动脚本错开重启。等三路计数恢复增长后再开始下一段录制。
+
+项目本地 librealsense 2.59.2 构建使用 [RSUSB 序列号补丁](../openarm_ws/scripts/sensors/librealsense-2.59.2-rsusb-serial.patch)。从上游源码重建时，在源码根目录用 `patch -p1` 应用补丁。相机脚本会用 `.env.cameras` 的 `camera_*_usb` 选择设备，使每个相机进程只枚举自己的相机。
+
 ## 运行
 
 ```bash
@@ -48,7 +52,7 @@ python data_collection/data_collection.py
 
 ### 采集 SOP（含回 hands_up / 回 home）
 
-1. 起好遥操作后先不动手，看终端 `Status=... joint=True cmd=True cmd_age(...)` 四项都在 0.05 s 以内；
+1. 起好遥操作后先看采集终端。等到 `Status=ready`、`tf=ready`、`joint=True`、`cmd=True`，且 `cmd_age(...)` 四项都在 0.05 s 以内。若显示 `waiting_for_tf`，日志会列出缺失的末端坐标系；
 2. 右手 B 开始录制 → 做示教 →（手柄回 hands_up，这段会一并被记录）；
 3. 确认已回到 hands_up 且手臂静止，再按 B 停止保存；若这条不合格，录制中按右摇杆按下直接丢弃；
 4. 最后才退出遥操作（退出时那次回 home 属于收尾，不应出现在数据里）。

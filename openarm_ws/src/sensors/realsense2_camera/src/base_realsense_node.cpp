@@ -93,8 +93,10 @@ size_t SyncedImuPublisher::getNumSubscribers()
 BaseRealSenseNode::BaseRealSenseNode(RosNodeBase& node,
                                      rs2::device dev,
                                      std::shared_ptr<Parameters> parameters,
-                                     bool use_intra_process) :
+                                     bool use_intra_process,
+                                     std::function<void()> on_color_frame) :
     _is_running(true),
+    _on_color_frame(std::move(on_color_frame)),
     _node(node),
     _logger(node.get_logger()),
     _parameters(parameters),
@@ -1083,6 +1085,9 @@ void BaseRealSenseNode::publishFrame(
             }
         }
     }
+
+    if (stream == COLOR && _on_color_frame)
+        _on_color_frame();
 
     // Publish stream camera info
     if(info_publishers.find(stream) != info_publishers.end())

@@ -688,6 +688,7 @@ class DataCollectionNode(Node):
         self._shutdown_requested = False
         self._lock = threading.RLock()
         self._sync_count = 0
+        self._last_image_sync = None
         self._received_count = {"head": 0, "left": 0, "right": 0}
         self._last_warning: Dict[str, float] = {}
 
@@ -762,7 +763,7 @@ class DataCollectionNode(Node):
         self._keyboard.start()
 
         self.get_logger().info(
-            "Ready. Topics: joints=%s odom=%s cmd_vel=%s ee=[%s, %s]"
+            "Collector started. Topics: joints=%s odom=%s cmd_vel=%s ee=[%s, %s]"
             % (
                 args.joint_states_topic,
                 args.odom_topic,
@@ -881,11 +882,17 @@ class DataCollectionNode(Node):
                 self.args.world_frame,
                 frame,
                 Time(),
-                timeout=Duration(seconds=0.05),
             )
             return _pose_from_transform(transform)
         except TransformException:
             return None
+
+    def _missing_ee_frames(self) -> List[str]:
+        latest = Time()
+        return [
+            frame for frame in (self.args.left_ee_frame, self.args.right_ee_frame)
+            if not self._tf_buffer.can_transform(self.args.world_frame, frame, latest)
+        ]
 
     def _on_arm_cmd(self, msg: Float64MultiArray, side: str):
         if len(msg.data) != 7:
@@ -957,7 +964,6 @@ class DataCollectionNode(Node):
             self.get_logger().info("Controller B: stop & save.")
             self.stop_recording(save=True)
         else:
-            self.get_logger().info("Controller B: start recording.")
             self.toggle_recording()
 
     def _discard_from_controller(self):
@@ -1003,9 +1009,11 @@ class DataCollectionNode(Node):
         left_msg: CompressedImage,
         right_msg: CompressedImage,
     ):
-        self._sync_count += 1
         now = float(time.perf_counter())
         with self._lock:
+            self._sync_count += 1
+            if head_msg.data and left_msg.data and right_msg.data:
+                self._last_image_sync = now
             recording = self._recording
             state = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in self._latest.items()}
 
@@ -1035,10 +1043,16 @@ class DataCollectionNode(Node):
         left_eef = self._lookup_ee(self.args.left_ee_frame)
         right_eef = self._lookup_ee(self.args.right_ee_frame)
         if left_eef is None or right_eef is None:
+            missing_frames = [
+                frame for frame, pose in (
+                    (self.args.left_ee_frame, left_eef),
+                    (self.args.right_ee_frame, right_eef),
+                ) if pose is None
+            ]
             self._warn_throttled(
                 "missing_eef",
-                "TF 里取不到 %s / %s，跳过该帧（检查 robot_state_publisher 与 TF 树）"
-                % (self.args.left_ee_frame, self.args.right_ee_frame),
+                "缺少末端 TF %s → [%s]，跳过该帧。请检查 robot_state_publisher。"
+                % (self.args.world_frame, ", ".join(missing_frames)),
             )
             return
 
@@ -1096,12 +1110,33 @@ class DataCollectionNode(Node):
                 self.get_logger().warning("Still saving; please wait.")
                 return
             if not self._recording:
+                if not self._images_ready(time.perf_counter()):
+                    self.get_logger().warning(
+                        "三路相机近期没有同步图像，录制未开始。"
+                        "各路累计收帧 head=%d left=%d right=%d。"
+                        % (
+                            self._received_count["head"],
+                            self._received_count["left"],
+                            self._received_count["right"],
+                        )
+                    )
+                    return
+                missing_frames = self._missing_ee_frames()
+                if missing_frames:
+                    self.get_logger().warning(
+                        "缺少末端 TF %s → [%s]，录制未开始。请检查 robot_state_publisher。"
+                        % (self.args.world_frame, ", ".join(missing_frames))
+                    )
+                    return
                 self.episode.reset()
                 self._recording = True
                 self._recording_started_at = time.monotonic()
                 self.get_logger().info("Data collection started.")
                 return
         self.stop_recording(save=True)
+
+    def _images_ready(self, now: float) -> bool:
+        return self._last_image_sync is not None and now - self._last_image_sync < 1.0
 
     def stop_recording(self, save: bool):
         with self._lock:
@@ -1157,14 +1192,22 @@ class DataCollectionNode(Node):
             )
         with self._lock:
             recording = self._recording
+            now = time.perf_counter()
+            images_ready = self._images_ready(now)
             frames = self.episode.frame_count
             has_joint = self._latest["has_joint"]
             has_odom = self._latest["has_odom"]
             has_cmd = self._latest["has_cmd"]
             cmd_times = self._latest["cmd_times"].copy()
             intent_times = self._latest["intent_times"].copy()
-        status = "recording" if recording else "ready"
-        now = time.perf_counter()
+        missing_frames = self._missing_ee_frames()
+        status = "ready"
+        if not images_ready:
+            status = "waiting_for_images"
+        elif missing_frames:
+            status = "waiting_for_tf"
+        if recording:
+            status = "recording"
         if np.all(np.isfinite(cmd_times)):
             age = np.maximum(0.0, now - cmd_times)
             cmd_text = "%.3f/%.3f/%.3f/%.3f" % tuple(age)
@@ -1179,7 +1222,7 @@ class DataCollectionNode(Node):
             intent_text = "无数据"
         self.get_logger().info(
             "Status=%s frames=%s synced=%s recv=h:%s/l:%s/r:%s "
-            "joint=%s odom=%s cmd=%s cmd_age(L臂/L夹/R臂/R夹)=%s "
+            "joint=%s odom=%s cmd=%s tf=%s cmd_age(L臂/L夹/R臂/R夹)=%s "
             "intent_age(L/R)=%s（大或“无数据”表示当前没有握把跟踪）"
             % (
                 status,
@@ -1191,6 +1234,7 @@ class DataCollectionNode(Node):
                 has_joint,
                 has_odom,
                 has_cmd,
+                "missing:" + ",".join(missing_frames) if missing_frames else "ready",
                 cmd_text,
                 intent_text,
             )

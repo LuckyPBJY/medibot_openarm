@@ -1,20 +1,19 @@
-#!/bin/bash
+#!/usr/bin/env bash
+
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-workspace_dir="$(cd "${script_dir}/../.." && pwd)"
+script_path="${script_dir}/$(basename "${BASH_SOURCE[0]}")"
+project_dir="$(cd "${script_dir}/../../.." && pwd)"
+source "${script_dir}/../runtime.sh"
+source "${script_dir}/../terminal.sh"
 
-shell_type=${SHELL##*/}
-shell_exec="exec $shell_type"
-
-if [[ ! -f /opt/ros/humble/setup.bash ]]; then
-  echo "未找到 ROS 2 Humble: /opt/ros/humble/setup.bash" >&2
-  exit 1
+if [[ "${1:-}" == --list ]]; then
+  status=0
+  "${script_dir}/realsense.sh" --list || status=$?
+  if [[ -t 0 ]]; then read -r -p "按 Enter 关闭此终端..." || true; fi
+  exit "$status"
 fi
-source /opt/ros/humble/setup.bash
 
-if [[ ! -f "${workspace_dir}/install/setup.bash" ]]; then
-  echo "OpenArm 工作空间尚未构建，请先运行 ${workspace_dir}/scripts/build.sh" >&2
-  exit 1
+if ! medibot_has_isolated_ros "${project_dir}"; then
+  source "${project_dir}/source_all.sh" || exit 1
 fi
-source "${workspace_dir}/install/setup.bash"
-
-gnome-terminal --title="realsense" -- "$shell_type" -c "ros2 run realsense2_camera list_camera_node; $shell_exec"
+medibot_open_terminal "" realsense "${project_dir}" /bin/bash "${script_path}" --list >/dev/null

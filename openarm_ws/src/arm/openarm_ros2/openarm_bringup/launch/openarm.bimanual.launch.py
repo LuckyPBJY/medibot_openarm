@@ -90,7 +90,9 @@ def robot_nodes_spawner(context: LaunchContext, description_package, description
         package="robot_state_publisher",
         executable="robot_state_publisher",
         name="robot_state_publisher",
-        output="screen",
+        output="both",
+        respawn=True,
+        respawn_delay=2.0,
         namespace=namespace,
         parameters=[robot_description_param],
     )

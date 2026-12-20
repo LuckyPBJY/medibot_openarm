@@ -41,18 +41,14 @@ _activate_openarm() {
   return 1
 }
 
+source "${SCRIPT_DIR}/../runtime.sh"
+medibot_enter_ros "${REPO_DIR}" /bin/bash "${SCRIPT_DIR}/multi_rollout.sh" "$@"
 set +u
-# shellcheck disable=SC1091
-source /opt/ros/humble/setup.bash
-# shellcheck disable=SC1091
-source "${WS_DIR}/install/setup.bash"
+source "${REPO_DIR}/source_all.sh"
 set -u
 
 _activate_openarm || exit 1
-_PYTHON="${CONDA_PREFIX:-}/bin/python3"
-if [[ ! -x "${_PYTHON}" ]]; then
-  _PYTHON="$(command -v python3)"
-fi
+_PYTHON="$(command -v python3)"
 
 export MEDIBOT_OPENARM_ROOT="${REPO_DIR}"
 exec "${_PYTHON}" "${SCRIPT_DIR}/multi_rollout.py" "$@"

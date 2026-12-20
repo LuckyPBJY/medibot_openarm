@@ -28,6 +28,7 @@ usage() {
 EOF
 }
 
+original_args=("$@")
 MODE="${1:-}"
 if [[ -z "${MODE}" ]]; then usage; exit 2; fi
 shift || true
@@ -75,6 +76,8 @@ INSTALL_SETUP="${WS_DIR}/install/setup.bash"
 POLICY_SRC="${WS_DIR}/src/policy/openarm_policy_client"
 CONFIG_PATH="${REPO_DIR}/data_collection/config.yaml"
 HOME_FLAG="/tmp/rbm-openarm-policy-home-${UID}"
+source "${SCRIPT_DIR}/../runtime.sh"
+medibot_enter_ros "${REPO_DIR}" /bin/bash "${SCRIPT_DIR}/launch_policy.sh" "${original_args[@]}"
 
 if ! $SKIP_CHECK; then
   cat <<EOF
@@ -125,17 +128,11 @@ _activate_openarm() {
 }
 
 set +u
-# shellcheck disable=SC1091
-source /opt/ros/humble/setup.bash
-# shellcheck disable=SC1091
-source "${INSTALL_SETUP}"
+source "${REPO_DIR}/source_all.sh"
 set -u
 
 _activate_openarm || exit 1
-_PYTHON="${CONDA_PREFIX:-}/bin/python3"
-if [[ ! -x "${_PYTHON}" ]]; then
-  _PYTHON="$(command -v python3)"
-fi
+_PYTHON="$(command -v python3)"
 
 export PYTHONPATH="${POLICY_SRC}:${PYTHONPATH:-}"
 export MEDIBOT_OPENARM_ROOT="${REPO_DIR}"
@@ -143,7 +140,7 @@ export MEDIBOT_OPENARM_ROOT="${REPO_DIR}"
 if ! "${_PYTHON}" -c "import openpi_client, placo, rclpy, message_filters, tf2_ros, cv2, openarm_vr_ik_teleop" 2>/dev/null; then
   echo "[ERROR] 当前 Python 缺少依赖 (openpi_client / placo / rclpy / message_filters)." >&2
   echo "  请在 openarm 环境安装 openpi-client:" >&2
-  echo "    ${REPO_DIR}/deploy/openpi/openpi/.venv/bin/python -m pip install --no-deps -e \\" >&2
+  echo "    ${_PYTHON} -m pip install --no-deps -e \\" >&2
   echo "      ${REPO_DIR}/deploy/openpi/openpi/packages/openpi-client" >&2
   echo "  并确认 ${INSTALL_SETUP} 已 source." >&2
   exit 1
@@ -176,10 +173,12 @@ _BRINGUP_PID=""
 _GRIPPER_PID=""
 _POLICY_PID=""
 _EXIT_STATUS=0
+POLICY_PID_FILE="/tmp/medibot-openarm-policy-${UID}.pid"
 rm -f "${HOME_FLAG}"
 
 cleanup() {
-  trap - SIGINT SIGTERM EXIT
+  local status=$?
+  trap - SIGINT SIGTERM SIGHUP EXIT
   if [[ -n "${_POLICY_PID:-}" ]] && kill -0 "${_POLICY_PID}" 2>/dev/null; then
     kill -TERM "${_POLICY_PID}" 2>/dev/null || true
     for _ in $(seq 1 100); do
@@ -197,9 +196,15 @@ cleanup() {
   fi
   kill "${_BRINGUP_PID:-}" "${_GRIPPER_PID:-}" 2>/dev/null || true
   wait "${_BRINGUP_PID:-}" "${_GRIPPER_PID:-}" 2>/dev/null || true
-  exit "${_EXIT_STATUS}"
+  if [[ -f "${POLICY_PID_FILE}" && "$(<"${POLICY_PID_FILE}")" == "$$" ]]; then
+    rm -f "${POLICY_PID_FILE}"
+  fi
+  exit "$status"
 }
-trap cleanup SIGINT SIGTERM EXIT
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 if $USE_BRINGUP; then
   echo "[INFO] 启动 bringup (real, forward_position_controller)..."
@@ -221,7 +226,6 @@ else
 fi
 
 echo "[INFO] 启动策略节点: mode=${MODE}, server=${SERVER_HOST}:${SERVER_PORT}, dry_run=${DRY_RUN}, max_joint_vel=${MAX_JOINT_VEL:-config}"
-POLICY_PID_FILE="/tmp/medibot-openarm-policy-${UID}.pid"
 printf '%s\n' "$$" >"${POLICY_PID_FILE}"
 _EXTRA_ROS_ARGS=()
 if [[ -n "${MAX_JOINT_VEL}" ]]; then
@@ -240,8 +244,7 @@ fi
   -p server_port:="${SERVER_PORT}" \
   -p dry_run:="${DRY_RUN}" \
   -p auto_enable:="${AUTO_ENABLE}" \
-  "${_EXTRA_ROS_ARGS[@]}" &
+  "${_EXTRA_ROS_ARGS[@]}" <&0 &
 _POLICY_PID=$!
 wait "${_POLICY_PID}" || _EXIT_STATUS=$?
-rm -f "${POLICY_PID_FILE}"
 exit "${_EXIT_STATUS}"

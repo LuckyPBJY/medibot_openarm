@@ -121,7 +121,8 @@ namespace realsense2_camera
         BaseRealSenseNode(RosNodeBase& node,
                           rs2::device dev,
                           std::shared_ptr<Parameters> parameters,
-                          bool use_intra_process = false);
+                          bool use_intra_process = false,
+                          std::function<void()> on_color_frame = {});
         ~BaseRealSenseNode();
         void publishTopics();
 
@@ -155,6 +156,7 @@ namespace realsense2_camera
 
         std::string _base_frame_id;
         bool _is_running;
+        std::function<void()> _on_color_frame;
         RosNodeBase& _node;
         std::string _camera_name;
         std::vector<rs2_option> _monitor_options;

@@ -1,0 +1,40 @@
+--- a/src/libusb/enumerator-libusb.cpp
++++ b/src/libusb/enumerator-libusb.cpp
+@@ -7,6 +7,8 @@
+ #include "types.h"
+ 
+ #include "libusb.h"
++#include <cstdlib>
++#include <fstream>
+ 
+ namespace librealsense
+ {
+@@ -81,6 +83,9 @@
+         {
+             std::vector<usb_device_info> rv;
+             auto ctx = std::make_shared<usb_context>();
++#ifdef __linux__
++            const char * camera_serial = std::getenv("MEDIBOT_REALSENSE_USB_SERIAL");
++#endif
+ 
+             for (uint8_t idx = 0; idx < ctx->device_count(); ++idx)
+             {
+@@ -93,6 +98,18 @@
+                 auto ret = libusb_get_device_descriptor(device, &desc);
+                 if (LIBUSB_SUCCESS == ret)
+                 {
++#ifdef __linux__
++                    if (camera_serial && *camera_serial)
++                    {
++                        // Read the OS-cached serial without opening or claiming a camera.
++                        const auto path = get_device_path(device);
++                        const auto port = path.substr(0, path.rfind('-'));
++                        std::ifstream serial_file("/sys/bus/usb/devices/" + port + "/serial");
++                        std::string serial;
++                        if (!std::getline(serial_file, serial) || serial != camera_serial)
++                            continue;
++                    }
++#endif
+                     auto sd = get_subdevices(device, desc);
+                     rv.insert(rv.end(), sd.begin(), sd.end());
+                 }

@@ -33,7 +33,9 @@ done
 _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _WS="$(cd "$_SCRIPT_DIR/../.." && pwd)"
 _REPO="$(cd "$_WS/.." && pwd)"          # 仓库根目录（openarm_env 若存在则在根目录）
-_INSTALL="$_WS/install"
+source "$_SCRIPT_DIR/../runtime.sh"
+medibot_enter_ros "$_REPO" /bin/bash "${_SCRIPT_DIR}/launch_vr_teleop.sh" "$@"
+source "$_REPO/source_all.sh"
 
 # 启动前准备工作提示
 if ! $SKIP_CHECK; then
@@ -98,10 +100,7 @@ _activate_openarm() {
 _activate_openarm || exit 1
 
 # 子进程继承当前已激活环境；显式使用 conda python，避免落到系统 python3
-_PYTHON="${CONDA_PREFIX:-}/bin/python3"
-if [ ! -x "$_PYTHON" ]; then
-  _PYTHON="$(command -v python3)"
-fi
+_PYTHON="$(command -v python3)"
 
 echo "[INFO] Python: $_PYTHON"
 if ! "$_PYTHON" -c "import xrobotoolkit_sdk, placo" 2>/dev/null; then
@@ -134,7 +133,8 @@ fi
 # 清理函数：先停 IK 发布，再独占回 home，最后停 bringup。
 # 不可在 IK 仍发布 hands_up 时并行 go_home，否则会剧烈抖动并停在 hands_up。
 _cleanup() {
-  trap - SIGINT SIGTERM EXIT
+  local status=$?
+  trap - SIGINT SIGTERM SIGHUP EXIT
   echo "[INFO] 正在关闭 VR 遥操作（机械臂将回到 home）..."
   if [ -n "${_IK_PID:-}" ] && kill -0 "${_IK_PID}" 2>/dev/null; then
     kill -TERM "${_IK_PID}" 2>/dev/null || true
@@ -145,28 +145,27 @@ _cleanup() {
     kill -KILL "${_IK_PID}" 2>/dev/null || true
   fi
   if [ -n "${_BRINGUP_PID:-}" ] && kill -0 "${_BRINGUP_PID}" 2>/dev/null; then
-    if [ ! -f "/tmp/rbm-openarm-control-${UID}/home_done" ]; then
+    if [ ! -f "${MEDIBOT_MENU_STATE_DIR:-/tmp/medibot-openarm-control-${UID}}/home_done" ]; then
       bash "${_SCRIPT_DIR}/go_home_arms.sh" || true
     fi
   fi
   kill ${_BRINGUP_PID:-} ${_XR_PID:-} ${_GRIPPER_PID:-} ${_IK_PID:-} 2>/dev/null || true
   wait ${_BRINGUP_PID:-} ${_XR_PID:-} ${_GRIPPER_PID:-} ${_IK_PID:-} 2>/dev/null || true
-  exit 0
+  exit "$status"
 }
-trap _cleanup SIGINT SIGTERM EXIT
+trap _cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # 0. 显示坐标系（供排查 VR 与机械臂对准）
 echo "[INFO] 坐标系信息："
-source /opt/ros/humble/setup.bash 2>/dev/null || true
-source "$_INSTALL/setup.bash" 2>/dev/null \
-  && "$_PYTHON" -c "from openarm_vr_ik_teleop.print_frames import main; main()" 2>/dev/null \
+"$_PYTHON" -c "from openarm_vr_ik_teleop.print_frames import main; main()" 2>/dev/null \
   || echo "  (跳过，需先 colcon build)"
 echo ""
 
 # 1. bringup
 echo "[INFO] 启动 bringup (use_fake_hardware=$_FAKE_ARG, bimanual=$BIMANUAL)..."
-source /opt/ros/humble/setup.bash 2>/dev/null || true
-source "$_INSTALL/setup.bash"
 # RViz 改由菜单 9（相机）统一打开，避免与三相机窗口重复
 if $BIMANUAL; then
   ros2 launch openarm_bringup openarm.bimanual.launch.py \
@@ -186,8 +185,6 @@ if $START_XR_BRIDGE; then
   echo "[INFO] 启动 xr_bridge..."
   (
     export LD_LIBRARY_PATH=/opt/apps/roboticsservice/SDK/x64:${LD_LIBRARY_PATH:-}
-    source /opt/ros/humble/setup.bash 2>/dev/null || true
-    source "$_INSTALL/setup.bash"
     exec "$_PYTHON" -c "from openarm_xr_bridge.xr_bridge_node import main; main()"
   ) &
   _XR_PID=$!
@@ -205,8 +202,6 @@ if [ -n "${_existing_gripper}" ]; then
 else
   echo "[INFO] 启动 gripper_cmd_node..."
   (
-    source /opt/ros/humble/setup.bash 2>/dev/null || true
-    source "$_INSTALL/setup.bash"
     exec "$_PYTHON" -c "from openarm_vr_ik_teleop.gripper_cmd_node import main; main()"
   ) &
   _GRIPPER_PID=$!
@@ -215,8 +210,6 @@ fi
 # 3. ik_teleop（前台，Ctrl+C 结束全部）
 echo "[INFO] 启动 ik_teleop（Ctrl+C 结束）..."
 (
-  source /opt/ros/humble/setup.bash 2>/dev/null || true
-  source "$_INSTALL/setup.bash"
   exec "$_PYTHON" -c "from openarm_vr_ik_teleop.ik_teleop_node import main; main()"
 ) &
 _IK_PID=$!

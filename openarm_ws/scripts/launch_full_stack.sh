@@ -13,6 +13,7 @@ launch_vr=false
 launch_record=false
 real_arm=false
 episode_name=""
+original_args=("$@")
 
 usage() {
   cat <<'EOF'
@@ -50,8 +51,9 @@ while (($#)); do
       ;;
     --real-arm) real_arm=true ;;
     --episode)
+      if [[ $# -lt 2 ]]; then echo "--episode requires a name." >&2; exit 2; fi
       shift
-      episode_name="${1:-}"
+      episode_name="$1"
       ;;
     -h|--help)
       usage
@@ -76,13 +78,11 @@ if $launch_arm && $launch_vr; then
   exit 2
 fi
 
-if [[ ! -f "${workspace_dir}/install/setup.bash" ]]; then
-  echo "Workspace is not built. Run ${script_dir}/build.sh first." >&2
-  exit 1
-fi
-
-source /opt/ros/humble/setup.bash
-source "${workspace_dir}/install/setup.bash"
+source "${script_dir}/runtime.sh"
+medibot_enter_ros "${project_dir}" /bin/bash "${script_dir}/launch_full_stack.sh" "${original_args[@]}"
+set +u
+source "${project_dir}/source_all.sh"
+set -u
 
 pids=()
 cleanup() {
@@ -91,7 +91,9 @@ cleanup() {
     wait "${pids[@]}" 2>/dev/null || true
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if $launch_chassis; then
   ros2 launch ranger_bringup ranger_mini_v3.launch.py &
@@ -100,7 +102,8 @@ if $launch_chassis; then
 fi
 
 if $launch_cameras; then
-  "${script_dir}/sensors/realsense.sh"
+  "${script_dir}/sensors/realsense.sh" --foreground &
+  pids+=("$!")
   sleep 2
 fi
 
@@ -139,8 +142,14 @@ if $launch_record; then
     conda activate openarm 2>/dev/null || true
   fi
   echo "[INFO] data_collection: SPACE=record/stop, ESC=quit"
-  "${record_cmd[@]}" &
+  "${record_cmd[@]}" <&0 &
   pids+=("$!")
 fi
 
-wait
+for pid in "${pids[@]}"; do
+  if ! kill -0 "$pid" 2>/dev/null; then
+    wait "$pid"
+    exit $?
+  fi
+done
+wait -n "${pids[@]}"

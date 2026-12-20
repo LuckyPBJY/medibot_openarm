@@ -6,12 +6,9 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ws_dir="$(cd "${script_dir}/../.." && pwd)"
 project_dir="$(cd "${ws_dir}/.." && pwd)"
 
-# ROS setup.bash 会读未定义变量
-set +u
-# shellcheck disable=SC1091
-source /opt/ros/humble/setup.bash
-# shellcheck disable=SC1091
-source "${ws_dir}/install/setup.bash"
+source "${script_dir}/../runtime.sh"
+medibot_enter_ros "${project_dir}" /bin/bash "${script_dir}/go_home_arms.sh" "$@"
+source "${project_dir}/source_all.sh"
 
 # Humble rclpy 只提供 Python 3.10。菜单常从 conda base(3.13) 启动，
 # 不能用 PATH 上的 python3，必须切到 openarm 或系统 3.10。

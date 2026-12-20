@@ -16,6 +16,7 @@
 #include "../include/base_realsense_node.h"
 #include <iostream>
 #include <map>
+#include <cstdlib>
 #include <mutex>
 #include <condition_variable>
 #include <signal.h>
@@ -65,7 +66,6 @@ RealSenseNodeFactory::on_deactivate(const rclcpp_lifecycle::State & state)
 {
     RCLCPP_INFO(get_logger(), "🛑 Lifecycle Transition | FROM: %s (%d) → TO: DEACTIVATING",
                 state.label().c_str(), state.id());
-    stopDevice();
     return CallbackReturn::SUCCESS;
 }
 
@@ -98,11 +98,14 @@ RealSenseNodeFactory::RealSenseNodeFactory(const std::string & node_name, const 
 
 RealSenseNodeFactory::~RealSenseNodeFactory()
 {
+    if (_color_watchdog)
+        _color_watchdog->cancel();
     _is_alive = false;
     if (_query_thread.joinable())
     {
         _query_thread.join();
     }
+    stopDevice();
 }
 
 std::string RealSenseNodeFactory::parseUsbPort(std::string line)
@@ -385,6 +388,29 @@ void RealSenseNodeFactory::init()
         {
             _initial_reset = _parameters->getOrDeclareParameter<bool>("initial_reset",false);
 
+#ifndef USE_LIFECYCLE_NODE
+            const double color_timeout = _parameters->getOrDeclareParameter<double>(
+                "standalone_color_timeout_s", 0.0);
+            if (color_timeout > 0.0)
+            {
+                using Clock = std::chrono::steady_clock;
+                const auto started = Clock::now();
+                _color_watchdog = this->create_wall_timer(std::chrono::seconds(1), [this, started, color_timeout]()
+                {
+                    const auto last_tick = _last_color_tick.load();
+                    const auto last = last_tick
+                        ? Clock::time_point(Clock::duration(last_tick)) : started;
+                    const auto timeout = last_tick ? color_timeout : color_timeout + 10.0;
+                    if (Clock::now() - last > std::chrono::duration<double>(timeout))
+                    {
+                        ROS_ERROR_STREAM("No color frames for " << timeout
+                            << " seconds; restarting the standalone camera process.");
+                        std::_Exit(EXIT_FAILURE);
+                    }
+                });
+            }
+#endif
+
             _query_thread = std::thread([=]()
             {
                 std::chrono::milliseconds timespan(static_cast<int>(_reconnect_timeout*1e3));
@@ -397,7 +423,10 @@ void RealSenseNodeFactory::init()
                         if (_device)
                         {
                             std::function<void(rs2::event_information&)> change_device_callback_function = [this](rs2::event_information& info){changeDeviceCallback(info);};
-                            _ctx.set_devices_changed_callback(change_device_callback_function);
+                            // In watchdog mode recover with a new process, since SDK hotplug
+                            // teardown and reinitialization can hang after USB disconnect.
+                            if (!_color_watchdog)
+                                _ctx.set_devices_changed_callback(change_device_callback_function);
                             // unconfigure lifecycle state ends here for lifecycled node
                             #ifndef USE_LIFECYCLE_NODE
                             startDevice();
@@ -482,8 +511,20 @@ void RealSenseNodeFactory::startDevice()
         case RS457_PID:
         case RS555_PID:
         case RS_USB2_PID:
-            _realSenseNode = std::unique_ptr<BaseRealSenseNode>(new BaseRealSenseNode(*this, _device, _parameters, this->get_node_options().use_intra_process_comms()));
+        {
+            std::function<void()> on_color_frame;
+            if (_color_watchdog)
+            {
+                on_color_frame = [this]()
+                {
+                    _last_color_tick.store(std::chrono::steady_clock::now().time_since_epoch().count());
+                };
+            }
+            _realSenseNode = std::make_unique<BaseRealSenseNode>(
+                *this, _device, _parameters, this->get_node_options().use_intra_process_comms(),
+                std::move(on_color_frame));
             break;
+        }
         default:
             ROS_FATAL_STREAM("Unsupported device!" << " Product ID: 0x" << pid_str);
             rclcpp::shutdown();
@@ -494,6 +535,8 @@ void RealSenseNodeFactory::startDevice()
     catch(const rs2::backend_error& e)
     {
         std::cerr << "Failed to start device: " << e.what() << '\n';
+        if (_color_watchdog)
+            std::_Exit(EXIT_FAILURE);
         _device.hardware_reset();
         _device = rs2::device();
     }

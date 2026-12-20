@@ -23,6 +23,8 @@
 #include "ros_node_base.h"
 #include <algorithm>
 #include <csignal>
+#include <atomic>
+#include <chrono>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -64,6 +66,7 @@ namespace realsense2_camera
 
         RosNodeBase::SharedPtr _node;
         rs2::device _device;
+        std::atomic<std::chrono::steady_clock::duration::rep> _last_color_tick{0};
         std::unique_ptr<BaseRealSenseNode> _realSenseNode;
         rs2::context _ctx;
         std::string _serial_no;
@@ -76,5 +79,6 @@ namespace realsense2_camera
         bool _is_alive;
         rclcpp::Logger _logger;
         std::shared_ptr<Parameters> _parameters;
+        rclcpp::TimerBase::SharedPtr _color_watchdog;
     };
 }//end namespace
